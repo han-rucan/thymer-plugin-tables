@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 
 const src = readFileSync(new URL('./plugin.js', import.meta.url), 'utf8');
 const names =
-	'isBorderLine, isRowLine, parseRow, parseTable, formatTable, tableRange, rowIndexAt, colIndexAt, addRow, removeRow, addColumn, removeColumn, rowsFromText';
+	'isBorderLine, isRowLine, parseRow, parseTable, formatTable, tableRange, rowIndexAt, colIndexAt, addRow, removeRow, addColumn, removeColumn, rowsFromText, cellStarts, moveCell, carryOffset';
 const t = new Function('AppPlugin', `${src}\nreturn { ${names} };`)(class {});
 
 const DRAWN = [
@@ -109,4 +109,32 @@ test('loose text becomes rows', () => {
 	assert.deepEqual(t.rowsFromText(['a\tb, x', 'c\td']), [['a', 'b, x'], ['c', 'd']]);
 	assert.deepEqual(t.rowsFromText(['a | b', '|---|---|', 'c | d']), [['a', 'b'], ['c', 'd']]);
 	assert.deepEqual(t.rowsFromText(['one', 'two']), [['one'], ['two']]);
+});
+
+test('cells start two characters after each separator', () => {
+	assert.deepEqual(t.cellStarts(DRAWN[1]), [2, 9, 19]);
+	assert.deepEqual(t.cellStarts('| a | b'), [2, 6]);
+	assert.deepEqual(t.cellStarts('|'), [1]);
+});
+
+test('Tab walks the cells, wraps to the next row and adds one at the end', () => {
+	const rows = [
+		['a', 'b'],
+		['c', 'd'],
+	];
+	assert.deepEqual(t.moveCell(rows, 0, 0, 1), { rows, row: 0, col: 1 });
+	assert.deepEqual(t.moveCell(rows, 0, 1, 1), { rows, row: 1, col: 0 });
+	assert.deepEqual(t.moveCell(rows, 1, 1, 1), { rows: [...rows, ['', '']], row: 2, col: 0 });
+	assert.deepEqual(t.moveCell(rows, 1, 0, -1), { rows, row: 0, col: 1 });
+	assert.deepEqual(t.moveCell(rows, 0, 0, -1), { rows, row: 0, col: 0 });
+	assert.deepEqual(t.moveCell(rows, 0, 9, 1), { rows, row: 1, col: 0 }); // caret past the last separator
+});
+
+test('the caret stays at the same spot of its cell when the line is redrawn', () => {
+	const before = '| Alfa | ok | prima riga';
+	const after = '| Alfa           | ok    | prima riga |';
+	assert.equal(t.carryOffset(before, 4, after), 4); // "Al|fa"
+	assert.equal(t.carryOffset(before, 10, after), 20); // "o|k"
+	assert.equal(t.carryOffset(before, before.length, after), 37); // end of "prima riga"
+	assert.equal(t.carryOffset('| Alfa      | ok |', 9, '| Alfa | ok  |'), 6); // padding collapses to the end of the text
 });

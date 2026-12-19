@@ -10,7 +10,14 @@ Thymer has no editable table block yet. This plugin keeps tables as plain text i
 +------+---------+--------------+
 ```
 
-Edit the text loosely (add a line like `| Gamma | ok | boh`, make a cell longer, break the borders), then run **Table: Align** and the whole grid is redrawn.
+Edit the text loosely (add a line like `| Gamma | ok | boh`, make a cell longer, break the borders): the whole grid is redrawn as soon as the cursor leaves the cell.
+
+## Keys
+
+Inside a table row:
+
+- **Tab** / **Shift+Tab**: go to the next / previous cell. Tab in the last cell adds a row.
+- Leaving a cell in any way (Tab, arrows, click) redraws the table.
 
 ## Commands
 
@@ -27,7 +34,7 @@ All in the Command Palette (Ctrl/Cmd+P), with the cursor inside the table:
 
 - Cells are plain text: no formatting, links or references inside a table.
 - A `|` inside a cell is read as a column separator.
-- Alignment is not automatic: run **Table: Align** after editing.
+- The cursor is moved by sending the editor a synthetic click, because the SDK cannot place it. If a Thymer update breaks that, Tab stops moving the cursor; the commands keep working.
 - When the cursor column cannot be worked out, **Add column** adds at the end and **Delete column** removes the last one.
 
 ## Installation from URL

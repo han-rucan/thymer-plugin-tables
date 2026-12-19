@@ -12,7 +12,9 @@
  *   +------+---------+
  *
  * You edit the text loosely (type `| a | b | c` on a new line, make a cell
- * longer, break the borders) and "Table: Align" redraws the whole grid.
+ * longer, break the borders) and the grid is redrawn as soon as the caret
+ * leaves the cell. Tab and Shift+Tab move to the next and previous cell; Tab in
+ * the last cell adds a row.
  *
  * Command Palette commands:
  *   - "Table: New"            → empty 3×3 table below the caret line
@@ -28,7 +30,9 @@
  * `.listitem-with-caret`, the caret is a `.listview-caret-self` element and a
  * selection is drawn as `.text-selection-self .text-selection` rectangles.
  * Opening the Command Palette moves focus away from the editor, so the last
- * caret and selection seen in the editor are remembered.
+ * caret and selection seen in the editor are remembered. There is no API to
+ * place the caret either: it is moved by sending the editor a synthetic click
+ * (pointer + mouse events) on the character it should land on.
  *
  * Paste this file into Custom Code as-is (no `export`, no build step needed).
  */
@@ -36,9 +40,11 @@
 const LISTITEM_SELECTOR = '.listitem[data-guid]';
 const CARET_LINE_SELECTOR = '.listitem.listitem-with-caret[data-guid]';
 const CARET_SELECTOR = '.listview-caret-self';
+const CODE_BLOCK_SELECTOR = '.block-codelang';
 const SELECTION_HIGHLIGHT_SELECTOR = '.text-selection-self .text-selection';
 const STASH_MAX_AGE_MS = 5 * 60 * 1000;
 const MIN_COL_WIDTH = 3;
+const RENDER_WAIT_FRAMES = 60;
 
 // ---------------------------------------------------------------------------
 // Pure logic (no DOM, no Thymer API) — covered by tables.test.mjs
@@ -152,6 +158,63 @@ function colIndexAt(line, offset) {
 	const mark = isBorderLine(line) && line.trim().startsWith('+') ? '+' : '|';
 	const before = line.slice(0, offset).split(mark).length - 1;
 	return Math.max(0, before - 1);
+}
+
+/**
+ * Offsets where the text of each cell starts in a `| a | b |` line.
+ * @param {string} line
+ * @returns {number[]}
+ */
+function cellStarts(line) {
+	const out = [];
+	for (let i = 0; i < line.length; i++) if (line[i] === '|') out.push(Math.min(i + 2, line.length));
+	if (out.length > 1 && line.trimEnd().endsWith('|')) out.pop();
+	return out;
+}
+
+/**
+ * The cell reached from (row, col) by Tab (dir 1) or Shift+Tab (dir -1). Tab
+ * past the last cell adds a row; Shift+Tab on the first cell stays there.
+ * @param {string[][]} rows
+ * @param {number} row
+ * @param {number} col
+ * @param {1|-1} dir
+ * @returns {{rows: string[][], row: number, col: number}}
+ */
+function moveCell(rows, row, col, dir) {
+	let norm = normalizeRows(rows.length ? rows : [['']]);
+	const cols = norm[0].length;
+	let r = Math.min(Math.max(row, 0), norm.length - 1);
+	let c = Math.min(Math.max(col, 0), cols - 1) + dir;
+	if (c >= cols) {
+		c = 0;
+		r++;
+		if (r >= norm.length) norm = addRow(norm, norm.length - 1);
+	} else if (c < 0) {
+		if (r === 0) c = 0;
+		else {
+			c = cols - 1;
+			r--;
+		}
+	}
+	return { rows: norm, row: r, col: c };
+}
+
+/**
+ * Where the caret should go in the redrawn line so it stays at the same spot
+ * of the same cell.
+ * @param {string} oldLine
+ * @param {number} oldOffset
+ * @param {string} newLine
+ */
+function carryOffset(oldLine, oldOffset, newLine) {
+	const oldStarts = cellStarts(oldLine);
+	const newStarts = cellStarts(newLine);
+	const col = Math.min(colIndexAt(oldLine, oldOffset) || 0, oldStarts.length - 1, newStarts.length - 1);
+	if (col < 0) return 0;
+	const cell = parseRow(newLine)[col] || '';
+	const into = Math.min(Math.max(oldOffset - oldStarts[col], 0), cell.length);
+	return newStarts[col] + into;
 }
 
 /** @param {string[][]} rows @param {number} after  row to insert below (-1 = on top) */
@@ -290,6 +353,71 @@ function readCaret(root) {
 	return { guid, offset };
 }
 
+/** @param {Element} root @param {string} guid */
+function findLine(root, guid) {
+	return root.querySelector(`${LISTITEM_SELECTOR}[data-guid="${CSS.escape(guid)}"]`);
+}
+
+/** @param {Element} li */
+function renderedText(li) {
+	return ownTextNodes(li)
+		.map((t) => t.data)
+		.join('');
+}
+
+/** True for a line of a code block, where tables live. */
+function inCodeBlock(li) {
+	return !!li.closest(CODE_BLOCK_SELECTOR);
+}
+
+/**
+ * Screen point of the character at `offset` in the line's own text.
+ * @param {Element} li
+ * @param {number} offset
+ * @returns {{x: number, y: number}|null}
+ */
+function pointAtOffset(li, offset) {
+	let idx = 0;
+	for (const t of ownTextNodes(li)) {
+		if (offset <= idx + t.length && t.length) {
+			const o = Math.min(offset - idx, t.length);
+			const range = document.createRange();
+			// Measure a real character: an empty range has no box in some browsers.
+			const atEnd = o >= t.length;
+			range.setStart(t, atEnd ? o - 1 : o);
+			range.setEnd(t, atEnd ? o : o + 1);
+			const rect = range.getBoundingClientRect();
+			if (!rect.height) return null;
+			return { x: atEnd ? rect.right - 1 : rect.left + 1, y: rect.top + rect.height / 2 };
+		}
+		idx += t.length;
+	}
+	return null;
+}
+
+/**
+ * Put the editor caret on a character by clicking it. Thymer ignores bare mouse
+ * events: it needs the pointer events that come with a real click.
+ * @param {Element} li
+ * @param {number} offset
+ * @returns {boolean} false when the character is not on screen
+ */
+function clickCaretAt(li, offset) {
+	li.scrollIntoView({ block: 'nearest' });
+	const pt = pointAtOffset(li, offset);
+	if (!pt) return false;
+	const el = document.elementFromPoint(pt.x, pt.y);
+	if (!el || closestLine(el) !== li) return false;
+	const base = { bubbles: true, cancelable: true, composed: true, view: window, clientX: pt.x, clientY: pt.y, button: 0, detail: 1 };
+	const pointer = { ...base, pointerId: 1, pointerType: 'mouse', isPrimary: true };
+	el.dispatchEvent(new PointerEvent('pointerdown', { ...pointer, buttons: 1 }));
+	el.dispatchEvent(new MouseEvent('mousedown', { ...base, buttons: 1 }));
+	el.dispatchEvent(new PointerEvent('pointerup', pointer));
+	el.dispatchEvent(new MouseEvent('mouseup', base));
+	el.dispatchEvent(new MouseEvent('click', base));
+	return true;
+}
+
 /**
  * GUIDs of the selected lines, in the order they appear on screen.
  * @param {Element} root
@@ -337,6 +465,9 @@ class Plugin extends AppPlugin {
 		/** @type {{caret: {guid: string, offset: number|null}|null, selected: string[], at: number}|null} */
 		this.stash = null;
 		this.busy = false;
+		/** @type {{guid: string, col: number|null}|null} the table cell the caret was last seen in */
+		this.lastCell = null;
+		this.mouseDown = false;
 
 		const commands = [
 			['Table: New', 'table', () => this.newTable()],
@@ -358,6 +489,13 @@ class Plugin extends AppPlugin {
 		window.addEventListener('mouseup', this.onEditorActivityLater, true);
 		window.addEventListener('keyup', this.onEditorActivityLater, true);
 		window.addEventListener('keydown', this.onEditorActivity, true); // before Ctrl/Cmd+P opens the palette
+
+		this.onTab = (ev) => this.handleTab(ev);
+		this.onMouseDown = () => (this.mouseDown = true);
+		this.onMouseUp = () => (this.mouseDown = false);
+		window.addEventListener('keydown', this.onTab, true);
+		window.addEventListener('mousedown', this.onMouseDown, true);
+		window.addEventListener('mouseup', this.onMouseUp, true);
 	}
 
 	onUnload() {
@@ -365,19 +503,27 @@ class Plugin extends AppPlugin {
 		window.removeEventListener('mouseup', this.onEditorActivityLater, true);
 		window.removeEventListener('keyup', this.onEditorActivityLater, true);
 		window.removeEventListener('keydown', this.onEditorActivity, true);
+		window.removeEventListener('keydown', this.onTab, true);
+		window.removeEventListener('mousedown', this.onMouseDown, true);
+		window.removeEventListener('mouseup', this.onMouseUp, true);
 	}
 
-	/** Run one command at a time and never let an error escape into the app. */
-	async guarded(fn) {
+	/**
+	 * Run one command at a time and never let an error escape into the app.
+	 * `automatic` is for what the plugin does unasked (Tab, redraw on leaving a
+	 * cell): it stays silent on errors and keeps the remembered caret.
+	 */
+	async guarded(fn, automatic = false) {
 		if (this.busy) return;
 		this.busy = true;
 		try {
 			await fn();
 		} catch (e) {
-			this.toast('Table: something went wrong', String((e && e.message) || e));
+			if (!automatic) this.toast('Table: something went wrong', String((e && e.message) || e));
 		} finally {
 			this.busy = false;
-			this.stash = null;
+			if (!automatic) this.stash = null;
+			this.lastCell = this.cellAt(this.scanRoot(), readCaret(this.scanRoot()));
 		}
 	}
 
@@ -396,8 +542,121 @@ class Plugin extends AppPlugin {
 			const caret = readCaret(root);
 			const selected = readSelectedLines(root);
 			if ((caret && inEditor) || selected.length) this.stash = { caret, selected, at: Date.now() };
+			if (inEditor) this.trackCell(root, caret, selected.length > 0);
 		} catch (e) {
 			// Never let caret tracking break typing in the editor.
+		}
+	}
+
+	/**
+	 * The table cell holding the caret, or null when the caret is not in a table.
+	 * @param {Element} root
+	 * @param {{guid: string, offset: number|null}|null} caret
+	 * @returns {{guid: string, col: number|null}|null}
+	 */
+	cellAt(root, caret) {
+		const li = caret && findLine(root, caret.guid);
+		if (!li || !inCodeBlock(li)) return null;
+		const text = renderedText(li);
+		return isTableLine(text) ? { guid: caret.guid, col: colIndexAt(text, caret.offset) } : null;
+	}
+
+	/** Redraw a table when the caret leaves one of its cells. */
+	trackCell(root, caret, selecting) {
+		const now = this.cellAt(root, caret);
+		const before = this.lastCell;
+		this.lastCell = now;
+		if (!before || this.mouseDown || selecting) return;
+		if (now && now.guid === before.guid && now.col === before.col) return;
+		void this.guarded(() => this.redrawAround(before.guid, caret), true);
+	}
+
+	/**
+	 * Redraw the table holding line `guid`, keeping the caret in its cell.
+	 * @param {string} guid
+	 * @param {{guid: string, offset: number|null}|null} caret
+	 */
+	async redrawAround(guid, caret) {
+		const ctx = await this.lineContext(guid);
+		if (!ctx || !ctx.inCodeBlock) return;
+		const texts = ctx.siblings.map(lineText);
+		const range = tableRange(texts, ctx.index);
+		if (!range) return;
+		const tableLines = texts.slice(range.start, range.end + 1);
+		const lines = formatTable(parseTable(tableLines));
+		if (lines.length === tableLines.length && lines.every((l, i) => l === tableLines[i])) return;
+
+		// Lines are rewritten in place, so a row can end up on another line: note where the caret belongs.
+		let target = null;
+		const at = caret ? ctx.siblings.findIndex((s) => s.guid === caret.guid) : -1;
+		if (caret && caret.offset !== null && at >= range.start && at <= range.end && isRowLine(texts[at])) {
+			const index = 1 + 2 * rowIndexAt(tableLines, at - range.start);
+			target = { index, offset: carryOffset(texts[at], caret.offset, lines[index]) };
+		}
+
+		await this.writeLines(ctx, range.start, range.end, lines);
+		if (target) await this.placeCaret(ctx, range.start, target.index, target.offset, lines[target.index]);
+	}
+
+	/**
+	 * Tab / Shift+Tab inside a table row: go to the next / previous cell.
+	 * @param {KeyboardEvent} ev
+	 */
+	handleTab(ev) {
+		if (ev.key !== 'Tab' || ev.ctrlKey || ev.metaKey || ev.altKey || !ev.isTrusted) return;
+		let caret = null;
+		try {
+			const root = this.scanRoot();
+			caret = readCaret(root);
+			const li = caret && findLine(root, caret.guid);
+			if (!li || !inCodeBlock(li) || !isRowLine(renderedText(li))) return;
+		} catch (e) {
+			return;
+		}
+		ev.preventDefault();
+		ev.stopImmediatePropagation();
+		const dir = ev.shiftKey ? -1 : 1;
+		void this.guarded(() => this.tabMove(caret, dir), true);
+	}
+
+	/**
+	 * @param {{guid: string, offset: number|null}} caret
+	 * @param {1|-1} dir
+	 */
+	async tabMove(caret, dir) {
+		const ctx = await this.lineContext(caret.guid);
+		if (!ctx || !ctx.inCodeBlock) return;
+		const texts = ctx.siblings.map(lineText);
+		const range = tableRange(texts, ctx.index);
+		if (!range || !isRowLine(texts[ctx.index])) return;
+		const tableLines = texts.slice(range.start, range.end + 1);
+		const row = rowIndexAt(tableLines, ctx.index - range.start);
+		const col = colIndexAt(texts[ctx.index], caret.offset) || 0;
+		const to = moveCell(parseTable(tableLines), row, col, dir);
+		const lines = formatTable(to.rows);
+		const index = 1 + 2 * to.row;
+		await this.writeLines(ctx, range.start, range.end, lines);
+		await this.placeCaret(ctx, range.start, index, cellStarts(lines[index])[to.col], lines[index]);
+	}
+
+	/**
+	 * Put the caret at `offset` of the table line `index` (counted from the
+	 * table's first line), once the editor shows that line as `expected`.
+	 */
+	async placeCaret(ctx, start, index, offset, expected) {
+		let item = ctx.siblings[start + index];
+		if (!item || index > ctx.siblings.length - 1 - start) item = null;
+		// Lines created by the redraw are not in the old sibling list: read it again.
+		const fresh = await this.lineContext(ctx.siblings[start].guid);
+		if (fresh) item = fresh.siblings[fresh.index + index] || item;
+		if (!item) return;
+		for (let i = 0; i < RENDER_WAIT_FRAMES; i++) {
+			const li = findLine(this.scanRoot(), item.guid);
+			if (li && renderedText(li) === expected) {
+				clickCaretAt(li, offset);
+				return;
+			}
+			await new Promise((resolve) => requestAnimationFrame(resolve));
 		}
 	}
 
