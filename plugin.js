@@ -1,0 +1,572 @@
+/**
+ * Tables — global Thymer plugin.
+ *
+ * Thymer has no editable table block yet, so this plugin keeps tables as plain
+ * text inside a code block, drawn with +---+ borders (the same shape Thymer
+ * itself produces when an HTML table is pasted):
+ *
+ *   +------+---------+
+ *   | Name | Status  |
+ *   +------+---------+
+ *   | Alfa | ok      |
+ *   +------+---------+
+ *
+ * You edit the text loosely (type `| a | b | c` on a new line, make a cell
+ * longer, break the borders) and "Table: Align" redraws the whole grid.
+ *
+ * Command Palette commands:
+ *   - "Table: New"            → empty 3×3 table below the caret line
+ *   - "Table: Align"          → redraw the table under the caret
+ *   - "Table: Add row"        → empty row below the caret row
+ *   - "Table: Add column"     → empty column right of the caret column
+ *   - "Table: Delete row"     → remove the caret row
+ *   - "Table: Delete column"  → remove the caret column
+ *   - "Table: From selection" → selected lines (CSV, tabs, `|`) become a table
+ *
+ * The SDK has no API for the caret or the selection, so both are read from the
+ * DOM: every line is a `.listitem[data-guid]`, the caret line carries
+ * `.listitem-with-caret`, the caret is a `.listview-caret-self` element and a
+ * selection is drawn as `.text-selection-self .text-selection` rectangles.
+ * Opening the Command Palette moves focus away from the editor, so the last
+ * caret and selection seen in the editor are remembered.
+ *
+ * Paste this file into Custom Code as-is (no `export`, no build step needed).
+ */
+
+const LISTITEM_SELECTOR = '.listitem[data-guid]';
+const CARET_LINE_SELECTOR = '.listitem.listitem-with-caret[data-guid]';
+const CARET_SELECTOR = '.listview-caret-self';
+const SELECTION_HIGHLIGHT_SELECTOR = '.text-selection-self .text-selection';
+const STASH_MAX_AGE_MS = 5 * 60 * 1000;
+const MIN_COL_WIDTH = 3;
+
+// ---------------------------------------------------------------------------
+// Pure logic (no DOM, no Thymer API) — covered by tables.test.mjs
+// ---------------------------------------------------------------------------
+
+/** Number of characters as the user counts them (an emoji is one, not two). */
+function textWidth(s) {
+	return Array.from(s).length;
+}
+
+/** `+----+----+` borders and markdown `| --- | --- |` separators. */
+function isBorderLine(line) {
+	const t = line.trim();
+	if (/^\+[-=+]+$/.test(t)) return true;
+	return /^\|?(\s*:?-{3,}:?\s*\|)*\s*:?-{3,}:?\s*\|?$/.test(t) && t.includes('|');
+}
+
+/** A line holding cells: starts with `|`. */
+function isRowLine(line) {
+	return line.trim().startsWith('|') && !isBorderLine(line);
+}
+
+function isTableLine(line) {
+	return isBorderLine(line) || isRowLine(line);
+}
+
+/**
+ * Cells of a `| a | b |` line, trimmed. The closing `|` is optional.
+ * @param {string} line
+ * @returns {string[]}
+ */
+function parseRow(line) {
+	let t = line.trim();
+	if (t.startsWith('|')) t = t.slice(1);
+	if (t.endsWith('|')) t = t.slice(0, -1);
+	return t.split('|').map((c) => c.trim());
+}
+
+/**
+ * Make every row as long as the longest one.
+ * @param {string[][]} rows
+ * @returns {string[][]}
+ */
+function normalizeRows(rows) {
+	const cols = Math.max(1, ...rows.map((r) => r.length));
+	return rows.map((r) => r.concat(Array(cols - r.length).fill('')));
+}
+
+/**
+ * Rows of a table from its lines; borders are dropped.
+ * @param {string[]} lines
+ * @returns {string[][]}
+ */
+function parseTable(lines) {
+	return normalizeRows(lines.filter(isRowLine).map(parseRow));
+}
+
+/**
+ * Lines of the drawn table: a border above, between and below all rows.
+ * @param {string[][]} rows
+ * @returns {string[]}
+ */
+function formatTable(rows) {
+	const norm = normalizeRows(rows.length ? rows : [['']]);
+	const widths = norm[0].map((_, c) => Math.max(MIN_COL_WIDTH, ...norm.map((r) => textWidth(r[c]))));
+	const border = '+' + widths.map((w) => '-'.repeat(w + 2)).join('+') + '+';
+	const out = [border];
+	for (const row of norm) {
+		out.push('| ' + row.map((cell, c) => cell + ' '.repeat(widths[c] - textWidth(cell))).join(' | ') + ' |');
+		out.push(border);
+	}
+	return out;
+}
+
+/**
+ * The run of consecutive table lines around `index`, or null if that line is
+ * not part of a table.
+ * @param {string[]} lines
+ * @param {number} index
+ * @returns {{start: number, end: number}|null}
+ */
+function tableRange(lines, index) {
+	if (index < 0 || index >= lines.length || !isTableLine(lines[index])) return null;
+	let start = index;
+	let end = index;
+	while (start > 0 && isTableLine(lines[start - 1])) start--;
+	while (end < lines.length - 1 && isTableLine(lines[end + 1])) end++;
+	return { start, end };
+}
+
+/**
+ * Which row of the parsed table the line at `index` belongs to. A border counts
+ * as the row above it; the top border gives -1 ("before the first row").
+ * @param {string[]} tableLines
+ * @param {number} index
+ */
+function rowIndexAt(tableLines, index) {
+	let row = -1;
+	for (let i = 0; i <= index && i < tableLines.length; i++) if (isRowLine(tableLines[i])) row++;
+	return row;
+}
+
+/**
+ * Which column the character offset falls in, or null when unknown.
+ * @param {string} line
+ * @param {number|null} offset
+ * @returns {number|null}
+ */
+function colIndexAt(line, offset) {
+	if (offset === null || offset === undefined || !isTableLine(line)) return null;
+	const mark = isBorderLine(line) && line.trim().startsWith('+') ? '+' : '|';
+	const before = line.slice(0, offset).split(mark).length - 1;
+	return Math.max(0, before - 1);
+}
+
+/** @param {string[][]} rows @param {number} after  row to insert below (-1 = on top) */
+function addRow(rows, after) {
+	const norm = normalizeRows(rows);
+	const at = Math.min(Math.max(after + 1, 0), norm.length);
+	return [...norm.slice(0, at), Array(norm[0] ? norm[0].length : 1).fill(''), ...norm.slice(at)];
+}
+
+/** @param {string[][]} rows @param {number} index */
+function removeRow(rows, index) {
+	return normalizeRows(rows).filter((_, i) => i !== index);
+}
+
+/** @param {string[][]} rows @param {number|null} after  column to insert after (null = at the end) */
+function addColumn(rows, after) {
+	return normalizeRows(rows).map((r) => {
+		const at = after === null ? r.length : Math.min(Math.max(after + 1, 0), r.length);
+		return [...r.slice(0, at), '', ...r.slice(at)];
+	});
+}
+
+/** @param {string[][]} rows @param {number} index */
+function removeColumn(rows, index) {
+	return normalizeRows(rows).map((r) => r.filter((_, c) => c !== index));
+}
+
+/**
+ * Rows from loose text lines: `|`, tab, `;` or `,` separated (first one found,
+ * in that order). Lines without a separator become one-cell rows.
+ * @param {string[]} lines
+ * @returns {string[][]}
+ */
+function rowsFromText(lines) {
+	const kept = lines.filter((l) => l.trim() !== '' && !isBorderLine(l));
+	const sep = ['|', '\t', ';', ','].find((s) => kept.some((l) => l.includes(s)));
+	if (!sep) return normalizeRows(kept.map((l) => [l.trim()]));
+	return normalizeRows(kept.map((l) => (sep === '|' ? parseRow(l) : l.split(sep).map((c) => c.trim()))));
+}
+
+// ---------------------------------------------------------------------------
+// DOM helpers: where the caret is, which lines are selected
+// ---------------------------------------------------------------------------
+
+/** @param {Node|null} node */
+function closestLine(node) {
+	const el = node && (node.nodeType === Node.ELEMENT_NODE ? /** @type {Element} */ (node) : node.parentElement);
+	return el ? el.closest(LISTITEM_SELECTOR) : null;
+}
+
+/**
+ * Text nodes that belong to this line itself (not to nested child lines).
+ * @param {Element} li
+ * @returns {Text[]}
+ */
+function ownTextNodes(li) {
+	/** @type {Text[]} */
+	const nodes = [];
+	const walker = document.createTreeWalker(li, NodeFilter.SHOW_TEXT);
+	for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+		const parent = n.parentElement;
+		if (parent && parent.closest(LISTITEM_SELECTOR) === li) nodes.push(/** @type {Text} */ (n));
+	}
+	return nodes;
+}
+
+/**
+ * Character offset of a DOM point within the line's own rendered text.
+ * @param {Text[]} texts
+ * @param {Node} node
+ * @param {number} offset
+ */
+function offsetInLine(texts, node, offset) {
+	const point = document.createRange();
+	point.setStart(node, offset);
+	let idx = 0;
+	for (const t of texts) {
+		if (t === node) return idx + offset;
+		if (point.comparePoint(t, t.length) <= 0) idx += t.length;
+		else break;
+	}
+	return idx;
+}
+
+/**
+ * @param {number} x
+ * @param {number} y
+ * @returns {{node: Node, offset: number}|null}
+ */
+function caretAt(x, y) {
+	const doc = /** @type {any} */ (document);
+	if (doc.caretPositionFromPoint) {
+		const p = doc.caretPositionFromPoint(x, y);
+		return p ? { node: p.offsetNode, offset: p.offset } : null;
+	}
+	if (doc.caretRangeFromPoint) {
+		const r = doc.caretRangeFromPoint(x, y);
+		return r ? { node: r.startContainer, offset: r.startOffset } : null;
+	}
+	return null;
+}
+
+/**
+ * The caret line and, when it can be worked out, the character offset in it.
+ * @param {Element} root
+ * @returns {{guid: string, offset: number|null}|null}
+ */
+function readCaret(root) {
+	const li = root.querySelector(CARET_LINE_SELECTOR) || closestLine(window.getSelection()?.focusNode || null);
+	const guid = li && li.getAttribute('data-guid');
+	if (!li || !guid) return null;
+
+	let offset = null;
+	const texts = ownTextNodes(li);
+	const sel = window.getSelection();
+	if (sel && sel.focusNode && closestLine(sel.focusNode) === li && sel.focusNode.nodeType === Node.TEXT_NODE) {
+		offset = offsetInLine(texts, sel.focusNode, sel.focusOffset);
+	} else {
+		// Thymer draws its own caret: hit-test the text right under it.
+		const lineRect = li.getBoundingClientRect();
+		for (const caret of /** @type {HTMLElement[]} */ (Array.from(document.querySelectorAll(CARET_SELECTOR)))) {
+			const r = caret.getBoundingClientRect();
+			const y = r.top + r.height / 2;
+			if (r.height < 1 || y < lineRect.top || y > lineRect.bottom) continue;
+			const saved = caret.style.pointerEvents;
+			caret.style.pointerEvents = 'none';
+			try {
+				const hit = caretAt(r.left + 1, y);
+				if (hit && closestLine(hit.node) === li) offset = offsetInLine(texts, hit.node, hit.offset);
+			} finally {
+				caret.style.pointerEvents = saved;
+			}
+			if (offset !== null) break;
+		}
+	}
+	return { guid, offset };
+}
+
+/**
+ * GUIDs of the selected lines, in the order they appear on screen.
+ * @param {Element} root
+ * @returns {string[]}
+ */
+function readSelectedLines(root) {
+	const lines = /** @type {Element[]} */ (Array.from(root.querySelectorAll(LISTITEM_SELECTOR)));
+	const hit = new Set();
+
+	const rects = lines.map((li) => ({ li, rect: li.getBoundingClientRect() }));
+	for (const h of Array.from(root.querySelectorAll(SELECTION_HIGHLIGHT_SELECTOR))) {
+		const r = h.getBoundingClientRect();
+		if (r.height < 1) continue;
+		const y = r.top + r.height / 2;
+		// Innermost line containing the rectangle's middle: nested lines come after their parent.
+		let found = null;
+		for (const { li, rect } of rects) if (rect.height > 0 && y >= rect.top && y <= rect.bottom) found = li;
+		if (found) hit.add(found);
+	}
+
+	if (!hit.size) {
+		const sel = window.getSelection();
+		if (sel && sel.rangeCount && !sel.isCollapsed) {
+			const range = sel.getRangeAt(0);
+			for (const li of lines) if (ownTextNodes(li).some((t) => range.intersectsNode(t))) hit.add(li);
+		}
+	}
+
+	return lines.filter((li) => hit.has(li)).map((li) => /** @type {string} */ (li.getAttribute('data-guid')));
+}
+
+// ---------------------------------------------------------------------------
+// Plugin
+// ---------------------------------------------------------------------------
+
+/** Plain text of a line: what a code block shows. */
+function lineText(item) {
+	return (item.segments || [])
+		.map((seg) => (typeof seg.text === 'string' ? seg.text : (seg.text && (seg.text.title || seg.text.link)) || ''))
+		.join('');
+}
+
+class Plugin extends AppPlugin {
+	onLoad() {
+		/** @type {{caret: {guid: string, offset: number|null}|null, selected: string[], at: number}|null} */
+		this.stash = null;
+		this.busy = false;
+
+		const commands = [
+			['Table: New', 'table', () => this.newTable()],
+			['Table: Align', 'align-justified', () => this.edit('align')],
+			['Table: Add row', 'text-plus', () => this.edit('addRow')],
+			['Table: Add column', 'column-insert-right', () => this.edit('addColumn')],
+			['Table: Delete row', 'circle-minus', () => this.edit('removeRow')],
+			['Table: Delete column', 'trash', () => this.edit('removeColumn')],
+			['Table: From selection', 'table-dashed', () => this.fromSelection()],
+		];
+		for (const [label, icon, fn] of commands) {
+			this.ui.addCommandPaletteCommand({ label, icon, onSelected: () => void this.guarded(fn) });
+		}
+
+		// Remember the caret and selection before the Command Palette takes focus.
+		this.onEditorActivity = () => this.capture();
+		this.onEditorActivityLater = () => requestAnimationFrame(() => this.capture());
+		document.addEventListener('selectionchange', this.onEditorActivityLater, true);
+		window.addEventListener('mouseup', this.onEditorActivityLater, true);
+		window.addEventListener('keyup', this.onEditorActivityLater, true);
+		window.addEventListener('keydown', this.onEditorActivity, true); // before Ctrl/Cmd+P opens the palette
+	}
+
+	onUnload() {
+		document.removeEventListener('selectionchange', this.onEditorActivityLater, true);
+		window.removeEventListener('mouseup', this.onEditorActivityLater, true);
+		window.removeEventListener('keyup', this.onEditorActivityLater, true);
+		window.removeEventListener('keydown', this.onEditorActivity, true);
+	}
+
+	/** Run one command at a time and never let an error escape into the app. */
+	async guarded(fn) {
+		if (this.busy) return;
+		this.busy = true;
+		try {
+			await fn();
+		} catch (e) {
+			this.toast('Table: something went wrong', String((e && e.message) || e));
+		} finally {
+			this.busy = false;
+			this.stash = null;
+		}
+	}
+
+	/** The element of the active panel, or the whole document as a fallback. */
+	scanRoot() {
+		const panel = this.ui.getActivePanel();
+		return (panel && panel.getElement()) || document.body;
+	}
+
+	capture() {
+		if (this.busy) return;
+		try {
+			// Only track while the editor has focus; the Command Palette must not reset it.
+			const inEditor = closestLine(document.activeElement) || closestLine(window.getSelection()?.focusNode || null);
+			const root = this.scanRoot();
+			const caret = readCaret(root);
+			const selected = readSelectedLines(root);
+			if ((caret && inEditor) || selected.length) this.stash = { caret, selected, at: Date.now() };
+		} catch (e) {
+			// Never let caret tracking break typing in the editor.
+		}
+	}
+
+	/** The remembered editor state, or what the editor shows right now. */
+	editorState() {
+		if (this.stash && Date.now() - this.stash.at < STASH_MAX_AGE_MS) return this.stash;
+		const root = this.scanRoot();
+		return { caret: readCaret(root), selected: readSelectedLines(root), at: Date.now() };
+	}
+
+	/**
+	 * A line with its siblings (the lines sharing its parent, in order).
+	 * @param {string} guid
+	 */
+	async lineContext(guid) {
+		const item = await this.data.getLineItem(guid);
+		if (!item) return null;
+		const record = item.getRecord();
+		const topLevel = !item.parent_guid || item.parent_guid === record.guid;
+		const parent = topLevel ? null : await this.data.getLineItem(item.parent_guid);
+		if (!topLevel && !parent) return null;
+		const siblings = (await record.getLineItems()).filter((i) => (topLevel ? !i.parent_guid || i.parent_guid === record.guid : i.parent_guid === item.parent_guid));
+		const index = siblings.findIndex((s) => s.guid === guid);
+		if (index < 0) return null;
+		return {
+			item,
+			record,
+			parentItem: parent,
+			inCodeBlock: !!parent && parent.type === 'block' && !!parent.getHighlightLanguage(),
+			siblings,
+			index,
+		};
+	}
+
+	/**
+	 * Replace the lines siblings[start..end] with `lines`. In a code block they
+	 * are rewritten in place; elsewhere they move into a new code block, since
+	 * the grid only lines up in a monospace font.
+	 */
+	async writeLines(ctx, start, end, lines) {
+		const old = ctx.siblings.slice(start, end + 1);
+		const seg = (text) => [{ type: 'text', text }];
+
+		if (!ctx.inCodeBlock) {
+			if (old.some((item) => item.children && item.children.length)) {
+				this.toast('Table: cannot convert', 'Some of these lines have nested lines under them.');
+				return;
+			}
+			await this.createBlock(ctx.record, ctx.parentItem, old[old.length - 1], lines);
+			for (const item of old) await item.delete();
+			return;
+		}
+
+		let last = start > 0 ? ctx.siblings[start - 1] : null;
+		for (let i = 0; i < lines.length; i++) {
+			if (i < old.length) {
+				if (lineText(old[i]) !== lines[i]) await old[i].setSegments(seg(lines[i]));
+				last = old[i];
+			} else {
+				const made = await ctx.record.createLineItem(ctx.parentItem, last, 'text', seg(lines[i]), null);
+				if (!made) throw new Error('Thymer refused to create a line.');
+				last = made;
+			}
+		}
+		for (const item of old.slice(lines.length)) await item.delete();
+	}
+
+	/** A plain-text code block holding `lines`, placed after `afterItem`. */
+	async createBlock(record, parentItem, afterItem, lines) {
+		const block = await record.createLineItem(parentItem, afterItem, 'block', null, null);
+		if (!block) throw new Error('Thymer refused to create a code block.');
+		await block.setHighlightLanguage('plaintext');
+		let last = null;
+		for (const text of lines) {
+			last = await record.createLineItem(block, last, 'text', [{ type: 'text', text }], null);
+			if (!last) throw new Error('Thymer refused to create a line.');
+		}
+		return block;
+	}
+
+	/**
+	 * @param {'align'|'addRow'|'addColumn'|'removeRow'|'removeColumn'} op
+	 * @param {{guid: string, offset: number|null}|null} [caret]  defaults to the editor caret
+	 */
+	async edit(op, caret = this.editorState().caret) {
+		const ctx = caret && (await this.lineContext(caret.guid));
+		if (!ctx) {
+			this.toast('Table: no cursor', 'Put the cursor inside a table first.');
+			return;
+		}
+		const texts = ctx.siblings.map(lineText);
+		const range = tableRange(texts, ctx.index);
+		if (!range) {
+			this.toast('Table: not a table', 'Put the cursor on a line that starts with | first.');
+			return;
+		}
+
+		const tableLines = texts.slice(range.start, range.end + 1);
+		let rows = parseTable(tableLines);
+		if (!rows.length) rows = [['']];
+		const row = rowIndexAt(tableLines, ctx.index - range.start);
+		const col = colIndexAt(texts[ctx.index], caret.offset);
+		const lastCol = rows[0].length - 1;
+
+		if (op === 'addRow') rows = addRow(rows, row);
+		if (op === 'addColumn') rows = addColumn(rows, col === null ? null : Math.min(col, lastCol));
+		if (op === 'removeRow') {
+			if (rows.length < 2) return this.toast('Table: last row', 'Delete the code block to remove the table.');
+			rows = removeRow(rows, Math.max(row, 0));
+		}
+		if (op === 'removeColumn') {
+			if (lastCol < 1) return this.toast('Table: last column', 'Delete the code block to remove the table.');
+			rows = removeColumn(rows, col === null ? lastCol : Math.min(col, lastCol));
+		}
+
+		await this.writeLines(ctx, range.start, range.end, formatTable(rows));
+	}
+
+	/** @param {{guid: string, offset: number|null}|null} [caret] */
+	async newTable(caret = this.editorState().caret) {
+		const lines = formatTable([['Col 1', 'Col 2', 'Col 3'], ['', '', ''], ['', '', '']]);
+		const ctx = caret && (await this.lineContext(caret.guid));
+		if (ctx) {
+			// Inside a code block the new table goes after the block, not into it.
+			if (ctx.inCodeBlock) {
+				const outer = await this.lineContext(ctx.parentItem.guid);
+				if (outer) return void (await this.createBlock(outer.record, outer.parentItem, outer.item, lines));
+			}
+			await this.createBlock(ctx.record, ctx.parentItem, ctx.item, lines);
+			return;
+		}
+		const panel = this.ui.getActivePanel();
+		const record = panel ? panel.getActiveRecord() : null;
+		if (!record) {
+			this.toast('Table: no page open', 'Open a page first.');
+			return;
+		}
+		const top = (await record.getLineItems()).filter((i) => !i.parent_guid || i.parent_guid === record.guid);
+		await this.createBlock(record, null, top.length ? top[top.length - 1] : null, lines);
+	}
+
+	/** @param {string[]} [selected]  defaults to the editor selection */
+	async fromSelection(selected = this.editorState().selected) {
+		const first = selected.length ? await this.lineContext(selected[0]) : null;
+		if (!first) {
+			this.toast('Table: nothing selected', 'Select the lines to turn into a table first.');
+			return;
+		}
+		const wanted = new Set(selected);
+		const indexes = first.siblings.map((s, i) => (wanted.has(s.guid) ? i : -1)).filter((i) => i >= 0);
+		const start = indexes[0];
+		const end = indexes[indexes.length - 1];
+		if (indexes.length !== selected.length || end - start + 1 !== indexes.length) {
+			this.toast('Table: cannot convert', 'Select lines that are next to each other, at the same level.');
+			return;
+		}
+		const rows = rowsFromText(first.siblings.slice(start, end + 1).map(lineText));
+		if (!rows.length) {
+			this.toast('Table: nothing to convert', 'The selected lines are empty.');
+			return;
+		}
+		await this.writeLines(first, start, end, formatTable(rows));
+	}
+
+	/**
+	 * @param {string} title
+	 * @param {string} message
+	 */
+	toast(title, message) {
+		this.ui.addToaster({ title, message, dismissible: true, autoDestroyTime: 3500 });
+	}
+}

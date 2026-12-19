@@ -1,0 +1,6 @@
+{
+	"ver": 1,
+	"name": "Tables",
+	"icon": "table",
+	"description": "Command Palette commands to create and tidy plain-text tables in code blocks."
+}
