@@ -14,7 +14,13 @@
  * You edit the text loosely (type `| a | b | c` on a new line, make a cell
  * longer, break the borders) and the grid is redrawn as soon as the caret
  * leaves the cell. Tab and Shift+Tab move to the next and previous cell; Tab in
- * the last cell adds a row.
+ * the last cell adds a row. Shift+Enter breaks the line inside a cell: the text
+ * lines between two borders are one row of the table.
+ *
+ *   +------+-----------+
+ *   | Alfa | first     |
+ *   |      | second    |
+ *   +------+-----------+
  *
  * Command Palette commands:
  *   - "Table: New"            → empty 3×3 table below the caret line
@@ -44,7 +50,7 @@ const CODE_BLOCK_SELECTOR = '.block-codelang';
 const SELECTION_HIGHLIGHT_SELECTOR = '.text-selection-self .text-selection';
 const STASH_MAX_AGE_MS = 5 * 60 * 1000;
 const MIN_COL_WIDTH = 3;
-const RENDER_WAIT_FRAMES = 60;
+const RENDER_WAIT_MS = 800;
 
 // ---------------------------------------------------------------------------
 // Pure logic (no DOM, no Thymer API) — covered by tables.test.mjs
@@ -53,6 +59,16 @@ const RENDER_WAIT_FRAMES = 60;
 /** Number of characters as the user counts them (an emoji is one, not two). */
 function textWidth(s) {
 	return Array.from(s).length;
+}
+
+/** Width of a cell: its longest line. */
+function cellWidth(cell) {
+	return Math.max(...cell.split('\n').map(textWidth));
+}
+
+/** How many lines a row takes: those of its tallest cell. */
+function rowHeight(row) {
+	return Math.max(1, ...row.map((cell) => cell.split('\n').length));
 }
 
 /** `+----+----+` borders and markdown `| --- | --- |` separators. */
@@ -94,29 +110,99 @@ function normalizeRows(rows) {
 }
 
 /**
- * Rows of a table from its lines; borders are dropped.
+ * Read a table from its lines.
+ *
+ * In a drawn table (one with +---+ borders) the lines between two borders are
+ * one row, and each of them adds a line to its cells (joined with "\n"). In a
+ * table without such borders (markdown, loose lines) every line is a row.
+ * Lines that are empty in every cell are dropped, except the one at `keep`
+ * (the caret line), so an emptied line disappears once the caret leaves it.
+ *
+ * `where[i]` tells where line i went: its row and, for a text line, which
+ * line of the row (`sub`). A border belongs to the row above it (-1 for the
+ * top one) and has `sub` null.
+ *
+ * @param {string[]} lines
+ * @param {number} [keep]
+ * @returns {{rows: string[][], where: {row: number, sub: number|null}[]}}
+ */
+function readTable(lines, keep = -1) {
+	const drawn = lines.some((l) => /^\+[-=+]+$/.test(l.trim()));
+	/** @type {{cells: string[], index: number}[][]} */
+	const groups = [];
+	const where = lines.map(() => ({ row: -1, sub: /** @type {number|null} */ (null) }));
+	let open = false;
+	lines.forEach((line, index) => {
+		if (!isRowLine(line)) {
+			open = false;
+			where[index].row = groups.length - 1;
+			return;
+		}
+		if (!open || !drawn) groups.push([]);
+		open = true;
+		groups[groups.length - 1].push({ cells: parseRow(line), index });
+	});
+
+	const rows = groups.map((group, row) => {
+		const full = group.filter((l) => l.index === keep || l.cells.some((c) => c !== ''));
+		const kept = full.length ? full : [group[0]];
+		let sub = 0;
+		for (const l of group) {
+			if (kept.includes(l)) sub = kept.indexOf(l);
+			where[l.index] = { row, sub };
+		}
+		const cols = Math.max(...kept.map((l) => l.cells.length));
+		return Array.from({ length: cols }, (_, c) => {
+			const cellLines = kept.map((l) => l.cells[c] || '');
+			// Keep the cell as tall as the caret line needs, but no taller than its text.
+			let height = cellLines.length;
+			while (height > 1 && cellLines[height - 1] === '' && kept[height - 1].index !== keep) height--;
+			return cellLines.slice(0, height).join('\n');
+		});
+	});
+	return { rows: normalizeRows(rows), where };
+}
+
+/**
+ * Rows of a table from its lines.
  * @param {string[]} lines
  * @returns {string[][]}
  */
 function parseTable(lines) {
-	return normalizeRows(lines.filter(isRowLine).map(parseRow));
+	return readTable(lines).rows;
 }
 
 /**
- * Lines of the drawn table: a border above, between and below all rows.
+ * Lines of the drawn table: a border above, between and below all rows. A row
+ * is as tall as its tallest cell.
  * @param {string[][]} rows
  * @returns {string[]}
  */
 function formatTable(rows) {
 	const norm = normalizeRows(rows.length ? rows : [['']]);
-	const widths = norm[0].map((_, c) => Math.max(MIN_COL_WIDTH, ...norm.map((r) => textWidth(r[c]))));
+	const widths = norm[0].map((_, c) => Math.max(MIN_COL_WIDTH, ...norm.map((r) => cellWidth(r[c]))));
 	const border = '+' + widths.map((w) => '-'.repeat(w + 2)).join('+') + '+';
 	const out = [border];
 	for (const row of norm) {
-		out.push('| ' + row.map((cell, c) => cell + ' '.repeat(widths[c] - textWidth(cell))).join(' | ') + ' |');
+		const cells = row.map((cell) => cell.split('\n'));
+		for (let sub = 0; sub < rowHeight(row); sub++) {
+			out.push('| ' + cells.map((l, c) => (l[sub] || '') + ' '.repeat(widths[c] - textWidth(l[sub] || ''))).join(' | ') + ' |');
+		}
 		out.push(border);
 	}
 	return out;
+}
+
+/**
+ * Index, in formatTable(rows), of line `sub` of row `row`.
+ * @param {string[][]} rows
+ * @param {number} row
+ * @param {number} [sub]
+ */
+function lineIndexOf(rows, row, sub = 0) {
+	let index = 1;
+	for (let r = 0; r < row; r++) index += rowHeight(rows[r]) + 1;
+	return index + Math.min(sub, rowHeight(rows[row]) - 1);
 }
 
 /**
@@ -142,9 +228,8 @@ function tableRange(lines, index) {
  * @param {number} index
  */
 function rowIndexAt(tableLines, index) {
-	let row = -1;
-	for (let i = 0; i <= index && i < tableLines.length; i++) if (isRowLine(tableLines[i])) row++;
-	return row;
+	if (!tableLines.length) return -1;
+	return readTable(tableLines).where[Math.min(Math.max(index, 0), tableLines.length - 1)].row;
 }
 
 /**
@@ -198,6 +283,25 @@ function moveCell(rows, row, col, dir) {
 		}
 	}
 	return { rows: norm, row: r, col: c };
+}
+
+/**
+ * Break line `sub` of a cell in two at character `into`, as Enter does in text.
+ * @param {string[][]} rows
+ * @param {number} row
+ * @param {number} col
+ * @param {number} sub
+ * @param {number} into
+ * @returns {string[][]}
+ */
+function breakCellLine(rows, row, col, sub, into) {
+	const norm = normalizeRows(rows).map((r) => r.slice());
+	const lines = norm[row][col].split('\n');
+	while (lines.length <= sub) lines.push('');
+	const at = Math.min(Math.max(into, 0), lines[sub].length);
+	lines.splice(sub, 1, lines[sub].slice(0, at).trimEnd(), lines[sub].slice(at).trimStart());
+	norm[row][col] = lines.join('\n');
+	return norm;
 }
 
 /**
@@ -465,7 +569,7 @@ class Plugin extends AppPlugin {
 		/** @type {{caret: {guid: string, offset: number|null}|null, selected: string[], at: number}|null} */
 		this.stash = null;
 		this.busy = false;
-		/** @type {{guid: string, col: number|null}|null} the table cell the caret was last seen in */
+		/** @type {{guid: string, row: string, col: number|null}|null} the table cell the caret was last seen in */
 		this.lastCell = null;
 		this.mouseDown = false;
 
@@ -490,7 +594,7 @@ class Plugin extends AppPlugin {
 		window.addEventListener('keyup', this.onEditorActivityLater, true);
 		window.addEventListener('keydown', this.onEditorActivity, true); // before Ctrl/Cmd+P opens the palette
 
-		this.onTab = (ev) => this.handleTab(ev);
+		this.onTab = (ev) => this.handleKey(ev);
 		this.onMouseDown = () => (this.mouseDown = true);
 		this.onMouseUp = () => (this.mouseDown = false);
 		window.addEventListener('keydown', this.onTab, true);
@@ -550,15 +654,21 @@ class Plugin extends AppPlugin {
 
 	/**
 	 * The table cell holding the caret, or null when the caret is not in a table.
+	 * `row` names the table row: the guid of the first of its text lines.
 	 * @param {Element} root
 	 * @param {{guid: string, offset: number|null}|null} caret
-	 * @returns {{guid: string, col: number|null}|null}
+	 * @returns {{guid: string, row: string, col: number|null}|null}
 	 */
 	cellAt(root, caret) {
 		const li = caret && findLine(root, caret.guid);
 		if (!li || !inCodeBlock(li)) return null;
 		const text = renderedText(li);
-		return isTableLine(text) ? { guid: caret.guid, col: colIndexAt(text, caret.offset) } : null;
+		if (!isTableLine(text)) return null;
+		let first = li;
+		if (isRowLine(text)) {
+			for (let prev = li.previousElementSibling; prev && prev.matches(LISTITEM_SELECTOR) && isRowLine(renderedText(prev)); prev = prev.previousElementSibling) first = prev;
+		}
+		return { guid: caret.guid, row: first.getAttribute('data-guid') || caret.guid, col: colIndexAt(text, caret.offset) };
 	}
 
 	/** Redraw a table when the caret leaves one of its cells. */
@@ -567,43 +677,75 @@ class Plugin extends AppPlugin {
 		const before = this.lastCell;
 		this.lastCell = now;
 		if (!before || this.mouseDown || selecting) return;
-		if (now && now.guid === before.guid && now.col === before.col) return;
-		void this.guarded(() => this.redrawAround(before.guid, caret), true);
+		if (now && now.row === before.row && now.col === before.col) return;
+		void this.guarded(() => this.redrawAround(before, caret), true);
 	}
 
 	/**
-	 * Redraw the table holding line `guid`, keeping the caret in its cell.
-	 * @param {string} guid
+	 * A table and the caret's place in it.
+	 * @param {string} guid  a line of the table
 	 * @param {{guid: string, offset: number|null}|null} caret
 	 */
-	async redrawAround(guid, caret) {
+	async tableAt(guid, caret) {
 		const ctx = await this.lineContext(guid);
-		if (!ctx || !ctx.inCodeBlock) return;
+		if (!ctx || !ctx.inCodeBlock) return null;
 		const texts = ctx.siblings.map(lineText);
 		const range = tableRange(texts, ctx.index);
-		if (!range) return;
+		if (!range) return null;
 		const tableLines = texts.slice(range.start, range.end + 1);
-		const lines = formatTable(parseTable(tableLines));
-		if (lines.length === tableLines.length && lines.every((l, i) => l === tableLines[i])) return;
+		const at = caret ? ctx.siblings.findIndex((s) => s.guid === caret.guid) : -1;
+		const inTable = at >= range.start && at <= range.end;
+		const table = readTable(tableLines, inTable ? at - range.start : -1);
+		const onRow = inTable && isRowLine(texts[at]);
+		return {
+			ctx,
+			range,
+			tableLines,
+			rows: table.rows,
+			// The caret's text line, when it is on one: its row, line in the row, column.
+			caret: onRow
+				? {
+						text: texts[at],
+						offset: caret.offset,
+						row: table.where[at - range.start].row,
+						sub: table.where[at - range.start].sub || 0,
+						col: Math.min(colIndexAt(texts[at], caret.offset) || 0, table.rows[0].length - 1),
+					}
+				: null,
+		};
+	}
+
+	/**
+	 * Redraw the table the caret just left, keeping the caret where it is now.
+	 * @param {{guid: string, row: string}} left
+	 * @param {{guid: string, offset: number|null}|null} caret
+	 */
+	async redrawAround(left, caret) {
+		// The line may be gone (joined with another by Backspace): fall back on the row's first line.
+		const t = (await this.tableAt(left.guid, caret)) || (await this.tableAt(left.row, caret));
+		if (!t) return;
+		const lines = formatTable(t.rows);
+		if (lines.length === t.tableLines.length && lines.every((l, i) => l === t.tableLines[i])) return;
 
 		// Lines are rewritten in place, so a row can end up on another line: note where the caret belongs.
 		let target = null;
-		const at = caret ? ctx.siblings.findIndex((s) => s.guid === caret.guid) : -1;
-		if (caret && caret.offset !== null && at >= range.start && at <= range.end && isRowLine(texts[at])) {
-			const index = 1 + 2 * rowIndexAt(tableLines, at - range.start);
-			target = { index, offset: carryOffset(texts[at], caret.offset, lines[index]) };
+		if (t.caret && t.caret.offset !== null) {
+			const index = lineIndexOf(t.rows, t.caret.row, t.caret.sub);
+			target = { index, offset: carryOffset(t.caret.text, t.caret.offset, lines[index]) };
 		}
-
-		await this.writeLines(ctx, range.start, range.end, lines);
-		if (target) await this.placeCaret(ctx, range.start, target.index, target.offset, lines[target.index]);
+		await this.writeLines(t.ctx, t.range.start, t.range.end, lines);
+		if (target) await this.placeCaret(t.ctx, t.range.start, target.index, target.offset, lines[target.index]);
 	}
 
 	/**
-	 * Tab / Shift+Tab inside a table row: go to the next / previous cell.
+	 * Keys inside a table row. Tab / Shift+Tab: next / previous cell.
+	 * Shift+Enter: break the line inside the cell.
 	 * @param {KeyboardEvent} ev
 	 */
-	handleTab(ev) {
-		if (ev.key !== 'Tab' || ev.ctrlKey || ev.metaKey || ev.altKey || !ev.isTrusted) return;
+	handleKey(ev) {
+		if (ev.ctrlKey || ev.metaKey || ev.altKey || !ev.isTrusted) return;
+		const lineBreak = ev.key === 'Enter' && ev.shiftKey;
+		if (ev.key !== 'Tab' && !lineBreak) return;
 		let caret = null;
 		try {
 			const root = this.scanRoot();
@@ -616,7 +758,7 @@ class Plugin extends AppPlugin {
 		ev.preventDefault();
 		ev.stopImmediatePropagation();
 		const dir = ev.shiftKey ? -1 : 1;
-		void this.guarded(() => this.tabMove(caret, dir), true);
+		void this.guarded(() => (lineBreak ? this.breakLine(caret) : this.tabMove(caret, dir)), true);
 	}
 
 	/**
@@ -624,19 +766,30 @@ class Plugin extends AppPlugin {
 	 * @param {1|-1} dir
 	 */
 	async tabMove(caret, dir) {
-		const ctx = await this.lineContext(caret.guid);
-		if (!ctx || !ctx.inCodeBlock) return;
-		const texts = ctx.siblings.map(lineText);
-		const range = tableRange(texts, ctx.index);
-		if (!range || !isRowLine(texts[ctx.index])) return;
-		const tableLines = texts.slice(range.start, range.end + 1);
-		const row = rowIndexAt(tableLines, ctx.index - range.start);
-		const col = colIndexAt(texts[ctx.index], caret.offset) || 0;
-		const to = moveCell(parseTable(tableLines), row, col, dir);
+		const t = await this.tableAt(caret.guid, caret);
+		if (!t || !t.caret) return;
+		const to = moveCell(t.rows, t.caret.row, t.caret.col, dir);
 		const lines = formatTable(to.rows);
-		const index = 1 + 2 * to.row;
-		await this.writeLines(ctx, range.start, range.end, lines);
-		await this.placeCaret(ctx, range.start, index, cellStarts(lines[index])[to.col], lines[index]);
+		const index = lineIndexOf(to.rows, to.row);
+		await this.writeLines(t.ctx, t.range.start, t.range.end, lines);
+		await this.placeCaret(t.ctx, t.range.start, index, cellStarts(lines[index])[to.col], lines[index]);
+	}
+
+	/**
+	 * Shift+Enter: the text after the caret goes to a new line of the same cell.
+	 * @param {{guid: string, offset: number|null}} caret
+	 */
+	async breakLine(caret) {
+		const t = await this.tableAt(caret.guid, caret);
+		if (!t || !t.caret) return;
+		const { row, col, sub, text, offset } = t.caret;
+		const start = cellStarts(text)[col];
+		const into = offset === null || start === undefined ? Infinity : offset - start;
+		const rows = breakCellLine(t.rows, row, col, sub, into);
+		const lines = formatTable(rows);
+		const index = lineIndexOf(rows, row, sub + 1);
+		await this.writeLines(t.ctx, t.range.start, t.range.end, lines);
+		await this.placeCaret(t.ctx, t.range.start, index, cellStarts(lines[index])[col], lines[index]);
 	}
 
 	/**
@@ -650,13 +803,15 @@ class Plugin extends AppPlugin {
 		const fresh = await this.lineContext(ctx.siblings[start].guid);
 		if (fresh) item = fresh.siblings[fresh.index + index] || item;
 		if (!item) return;
-		for (let i = 0; i < RENDER_WAIT_FRAMES; i++) {
+		// Timers, not animation frames: those stop while the window is hidden and would hang the plugin.
+		const deadline = Date.now() + RENDER_WAIT_MS;
+		while (Date.now() < deadline) {
 			const li = findLine(this.scanRoot(), item.guid);
 			if (li && renderedText(li) === expected) {
 				clickCaretAt(li, offset);
 				return;
 			}
-			await new Promise((resolve) => requestAnimationFrame(resolve));
+			await new Promise((resolve) => setTimeout(resolve, 16));
 		}
 	}
 

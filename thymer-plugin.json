@@ -2,7 +2,7 @@
   "id": "han-rucan.tables",
   "name": "Tables",
   "author": "Antonio Ruccia",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "type": "global",
   "description": "Plain-text tables in code blocks: create one, realign it after editing, add or remove rows and columns, or turn selected lines into a table.",
   "files": {

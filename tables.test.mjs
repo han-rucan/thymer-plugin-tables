@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 
 const src = readFileSync(new URL('./plugin.js', import.meta.url), 'utf8');
 const names =
-	'isBorderLine, isRowLine, parseRow, parseTable, formatTable, tableRange, rowIndexAt, colIndexAt, addRow, removeRow, addColumn, removeColumn, rowsFromText, cellStarts, moveCell, carryOffset';
+	'isBorderLine, isRowLine, parseRow, parseTable, formatTable, tableRange, rowIndexAt, colIndexAt, addRow, removeRow, addColumn, removeColumn, rowsFromText, cellStarts, moveCell, carryOffset, readTable, lineIndexOf, breakCellLine';
 const t = new Function('AppPlugin', `${src}\nreturn { ${names} };`)(class {});
 
 const DRAWN = [
@@ -39,8 +39,8 @@ test('a drawn table parses and formats back to itself', () => {
 	assert.deepEqual(t.formatTable(ROWS), DRAWN);
 });
 
-test('loose edits are realigned', () => {
-	const loose = [...DRAWN.slice(0, 4), '| Gamma la lunga | ok | boh', '| solo'];
+test('loose lines after the last border become rows and are realigned', () => {
+	const loose = [...DRAWN.slice(0, 5), '| Gamma la lunga | ok | boh', '| solo'];
 	assert.deepEqual(t.formatTable(t.parseTable(loose)), [
 		'+----------------+-------+------------+',
 		'| Nome           | Stato | Note       |',
@@ -48,9 +48,64 @@ test('loose edits are realigned', () => {
 		'| Alfa           | ok    | prima riga |',
 		'+----------------+-------+------------+',
 		'| Gamma la lunga | ok    | boh        |',
-		'+----------------+-------+------------+',
 		'| solo           |       |            |',
 		'+----------------+-------+------------+',
+	]);
+});
+
+const TALL = [
+	'+------+---------+',
+	'| Alfa | prima   |',
+	'|      | seconda |',
+	'+------+---------+',
+	'| Beta | sola    |',
+	'+------+---------+',
+];
+
+test('text lines between two borders are one row with multi-line cells', () => {
+	const { rows, where } = t.readTable(TALL);
+	assert.deepEqual(rows, [
+		['Alfa', 'prima\nseconda'],
+		['Beta', 'sola'],
+	]);
+	assert.deepEqual(where, [
+		{ row: -1, sub: null },
+		{ row: 0, sub: 0 },
+		{ row: 0, sub: 1 },
+		{ row: 0, sub: null },
+		{ row: 1, sub: 0 },
+		{ row: 1, sub: null },
+	]);
+	assert.deepEqual(t.formatTable(rows), TALL);
+	assert.equal(t.lineIndexOf(rows, 0, 1), 2);
+	assert.equal(t.lineIndexOf(rows, 1), 4);
+	assert.equal(t.rowIndexAt(TALL, 2), 0);
+	assert.equal(t.rowIndexAt(TALL, 4), 1);
+});
+
+test('a line empty in every cell is dropped, unless the caret is on it', () => {
+	const lines = ['+---+---+', '| a | b |', '|   |   |', '+---+---+'];
+	assert.deepEqual(t.readTable(lines).rows, [['a', 'b']]);
+	assert.deepEqual(t.readTable(lines).where[2], { row: 0, sub: 0 });
+	const kept = t.readTable(lines, 2);
+	assert.deepEqual(kept.rows, [['a\n', 'b\n']]);
+	assert.deepEqual(kept.where[2], { row: 0, sub: 1 });
+	assert.deepEqual(t.formatTable(kept.rows), ['+-----+-----+', '| a   | b   |', '|     |     |', '+-----+-----+']);
+	// A row never loses its only line.
+	assert.deepEqual(t.readTable(['+---+', '|   |', '+---+']).rows, [['']]);
+});
+
+test('Shift+Enter breaks one line of one cell at the caret', () => {
+	const rows = [['Alfa', 'prima seconda']];
+	assert.deepEqual(t.breakCellLine(rows, 0, 1, 0, 6), [['Alfa', 'prima\nseconda']]);
+	assert.deepEqual(t.breakCellLine(rows, 0, 1, 0, Infinity), [['Alfa', 'prima seconda\n']]);
+	assert.deepEqual(t.breakCellLine([['a', 'x\ny z\nw']], 0, 1, 1, 1), [['a', 'x\ny\nz\nw']]);
+	assert.deepEqual(t.breakCellLine([['a', 'x']], 0, 0, 1, 0), [['a\n\n', 'x']]);
+	assert.deepEqual(t.formatTable(t.breakCellLine(rows, 0, 1, 0, 6)), [
+		'+------+---------+',
+		'| Alfa | prima   |',
+		'|      | seconda |',
+		'+------+---------+',
 	]);
 });
 

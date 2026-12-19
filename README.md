@@ -17,7 +17,21 @@ Edit the text loosely (add a line like `| Gamma | ok | boh`, make a cell longer,
 Inside a table row:
 
 - **Tab** / **Shift+Tab**: go to the next / previous cell. Tab in the last cell adds a row.
+- **Shift+Enter**: break the line inside the cell. The text after the cursor goes to a new line of the same cell.
 - Leaving a cell in any way (Tab, arrows, click) redraws the table.
+
+## Multi-line cells
+
+The text lines between two borders are one row of the table, so a cell can hold several lines:
+
+```
++------+---------+
+| Alfa | first   |
+|      | second  |
++------+---------+
+```
+
+A line that is empty in every cell disappears when the cursor leaves it. To add a row by hand, type it below the last border (`| Gamma | ok`): a line typed right under another text line joins that row instead.
 
 ## Commands
 
